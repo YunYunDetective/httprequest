@@ -1,4 +1,44 @@
 #include "HttpConnection.h"
+#include <limits>
+
+namespace {
+// Parse as signed 64-bit to match TJS integers. Unknown/malformed is -1;
+// an explicitly empty response remains distinguishable from unknown length.
+long long parseDownloadLength(const TCHAR *text) {
+    if (!text) return -1;
+    while (*text == _T(' ') || *text == _T('\t')) ++text;
+    if (*text < _T('0') || *text > _T('9')) return -1;
+    long long length = 0;
+    while (*text >= _T('0') && *text <= _T('9')) {
+        unsigned digit = *text++ - _T('0');
+        if (length > ((std::numeric_limits<long long>::max)() - digit) / 10) return -1;
+        length = length * 10 + digit;
+    }
+    while (*text == _T(' ') || *text == _T('\t')) ++text;
+    return *text ? -1 : length;
+}
+} // namespace
+
+// The raw declared length stays separate from the legacy EOF fallback.
+long long HttpConnection::getDeclaredContentLength() const {
+	long long length = -1;
+	bool found = false;
+	for (const auto &field : responseHeaders) {
+		if (_tcsicmp(field.first.c_str(), _T("Content-Length")) == 0) {
+			if (found) return -1;
+			found = true;
+			length = parseDownloadLength(field.second.c_str());
+		}
+	}
+	return length;
+}
+
+void HttpConnection::updateContentLength() {
+	long long declared = getDeclaredContentLength();
+	validContentLength = declared >= 0;
+	contentLength = validContentLength ? declared : 0;
+}
+
 
 /**
  * Content-Type をパースして ContentType と encoding 指定を取得

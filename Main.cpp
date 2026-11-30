@@ -5,6 +5,8 @@
 using namespace std;
 #include <process.h>
 #include <atomic>
+#include <objidl.h>
+#include <limits>
 
 // メッセージコード
 #define	WM_HTTP_READYSTATE	(WM_APP+6)	// ステート変更
@@ -59,7 +61,7 @@ public:
 	HttpRequest(iTJSDispatch2 *objthis, iTJSDispatch2 *window, bool cert, const tjs_char *agentName, int api)
 		: objthis(objthis), window(window), http(nullptr),
 		  threadHandle(NULL), canceled(false), completionTimer(0),
-		outputStream(NULL), outputLength(0), inputStream(NULL), inputLength(0),
+		outputStream(NULL), outputLength(-1), inputStream(NULL), inputLength(0),
 		readyState(READYSTATE_UNINITIALIZED), statusCode(0),
 		requestId(++sNextRequestId)
 	{
@@ -103,6 +105,7 @@ public:
 	 */
 	void _open(const tjs_char *method, const tjs_char *url, const tjs_char *userName, const tjs_char *password) {
 		abort();
+		headRequest = _tcsicmp(method, _T("HEAD")) == 0;
 		if (http->open(method, url, userName, password)) {
 			onReadyStateChange(READYSTATE_OPEN);
 		} else {
@@ -137,6 +140,13 @@ public:
 	void _send(tTJSVariant *data, const tjs_char *sendStorage, const tjs_char *saveStorage, bool async=true) {
 		checkRunning();
 		checkOpen();
+		clearInput();
+		clearOutput();
+		canceled = false;
+		downloadError.clear();
+		statusCode = 0;
+		statusText = L"";
+		try {
 		if (saveStorage) {
 			outputStream = TVPCreateIStream(ttstr(saveStorage), TJS_BS_WRITE);
 			if (outputStream == NULL) {
@@ -188,6 +198,11 @@ public:
 		    startThread();
 		} else {
 		    threadMain(false);
+		}
+		} catch (...) {
+			clearInput();
+			closeOutput();
+			throw;
 		}
 	}
 	
@@ -254,7 +269,9 @@ public:
 	void clearOutput() {
 		closeOutput();
 		outputData.clear();
-		outputSize = outputLength = 0;
+		outputSize.store(0);
+		outputLength.store(-1);
+		// contentLength retains the previous response until new headers arrive.
 	}
 	
 
@@ -388,10 +405,17 @@ public:
 		return http->getEncoding();
 	}
 
-	DWORD getContentLength() {
-		return http->getContentLength();
+	tjs_int64 getContentLength() {
+		return publishedContentLength.load();
 	}
 	
+	tjs_int64 getReceivedLength() const { return outputSize.load(); }
+
+	void readResponseLength() {
+		outputLength.store(http->getDeclaredContentLength());
+		publishedContentLength.store(http->getContentLength());
+	}
+
 	/**
 	 * インスタンス生成ファクトリ
 	 */
@@ -526,11 +550,11 @@ protected:
 		}
 	}
 
-	void postProgress(bool upload, DWORD size, DWORD length) {
+	void postProgress(bool upload, long long size, long long length) {
 		DWORD now = GetTickCount();
 		if (now - lastProgressTick < 100) return;
 		lastProgressTick = now;
-		DWORDLONG bp = length ? (DWORDLONG)size * 10000 / length : 0;
+		unsigned bp = progressBasisPoints(size, length);
 		if (bp > 10000) bp = 10000;
 		postNotification(WM_HTTP_PROGRESS, (upload ? 0x8000 : 0) | (LPARAM)bp);
 	}
@@ -613,32 +637,39 @@ protected:
 	 * @param async 非同期時はtrue
 	 */
 	bool download(const void *buffer, DWORD size, bool async=true) {
-		if (outputStream) {
-			if (buffer) {
-				DWORD n = 0;
-				DWORD s = size;
-				while (s > 0) {
-					DWORD l;
-					if (outputStream->Write((BYTE*)buffer+n, s, &l) == S_OK) {
-						s -= l;
-						n += l;
-					} else {
-						break;
+		if (canceled.load()) return false;
+		if (!buffer || !size) return true;
+		try {
+			if (outputSize.load() > (std::numeric_limits<long long>::max)() - size) {
+				downloadError = L"receivedLength overflow";
+				return false;
+			}
+			if (outputStream) {
+				HRESULT hr = writeDownloadChunk(buffer, size);
+				if (FAILED(hr)) {
+					if (!canceled.load()) {
+						wchar_t message[96];
+						swprintf_s(message, L"saveStorage write failed (HRESULT 0x%08lX)", (unsigned long)hr);
+						downloadError = message;
 					}
+					return false;
 				}
 			} else {
-				outputStream->Release();
-				outputStream = NULL;
+				if (size > outputData.max_size() - outputData.size()) {
+					downloadError = L"response exceeds memory buffer capacity";
+					return false;
+				}
+				size_t offset = outputData.size();
+				outputData.resize(offset + size);
+				memcpy(outputData.data() + offset, buffer, size);
+				outputSize.fetch_add(size);
 			}
-		} else {
-			outputData.resize(outputSize + size);
-			memcpy(&outputData[outputSize], buffer, size);
+		} catch (...) {
+			downloadError = L"response storage failed";
+			return false;
 		}
-		outputSize += size;
-	    if (async) {
-		  postProgress(false, outputSize, outputLength);
-		}
-		return !canceled;
+		if (async) postProgress(false, outputSize.load(), outputLength.load());
+		return !canceled.load();
 	}
 	
 	/**
@@ -668,7 +699,8 @@ protected:
 		workerStage.store(1);
 	    if (async) postNotification(WM_HTTP_READYSTATE, READYSTATE_SENT);
 		inputSize = 0;
-		int errorCode;
+		int errorCode = HttpConnection::ERROR_INET;
+		try {
 		if (canceled) {
 			errorCode = HttpConnection::ERROR_CANCEL;
 			clearInput();
@@ -683,18 +715,29 @@ protected:
 				} else {
 					http->queryInfo();
 					outputSize = 0;
-					outputLength = http->getContentLength();
+					readResponseLength();
 					if (async) postNotification(WM_HTTP_READYSTATE, READYSTATE_RECEIVING);
-				    if ((responseResult = errorCode = http->response(async ? downloadCallback : downloadCallbackSync, (void*)this)) == HttpConnection::ERROR_NONE) {
-						closeOutput();
-					} else {
-						clearOutput();
+					responseResult = errorCode = http->response(async ? downloadCallback : downloadCallbackSync, (void*)this);
+					publishedContentLength.store(http->getContentLength());
+					if (errorCode == HttpConnection::ERROR_NONE && !headRequest &&
+						http->getStatusCode() != 204 && http->getStatusCode() != 304 &&
+						outputLength.load() >= 0 && outputSize.load() != outputLength.load()) {
+						downloadError = L"incomplete response: Content-Length mismatch";
 					}
 				}
 			} else {
 				clearInput();
 			}
 		}
+		} catch (...) {
+			downloadError = L"HTTP transfer failed with an exception";
+		}
+		clearInput();
+		// Release on success, network error, write failure, cancellation and exceptions.
+		// krkrz streams do not implement Commit; Release closes the file.
+		closeOutput();
+		if (canceled.load()) errorCode = HttpConnection::ERROR_CANCEL;
+		else if (!downloadError.empty()) errorCode = HttpConnection::ERROR_INET;
 		switch (errorCode) {
 		case HttpConnection::ERROR_NONE:
 			statusCode = http->getStatusCode();
@@ -706,7 +749,7 @@ protected:
 			break;
 		default:
 			statusCode = 0;
-			statusText = http->getErrorMessage();
+			statusText = downloadError.empty() ? http->getErrorMessage() : downloadError.c_str();
 			break;
 		}
 		workerStage.store(3);
@@ -764,6 +807,28 @@ protected:
 	}
 
 private:
+	static unsigned progressBasisPoints(long long size, long long length) {
+	    if (length <= 0 || size <= 0) return 0;
+	    if (size >= length) return 10000;
+	    return (unsigned)((long double)size * 10000 / length);
+	}
+
+	HRESULT writeDownloadChunk(const void *buffer, ULONG size) {
+	    const BYTE *data = (const BYTE *)buffer;
+	    while (size) {
+	        if (canceled.load()) return E_ABORT;
+	        ULONG written = 0;
+	        HRESULT result = outputStream->Write(data, size, &written);
+	        if (FAILED(result)) return result;
+	        // Some streams report S_OK with a short write (including zero).
+	        if (!written || written > size) return STG_E_WRITEFAULT;
+	        outputSize.fetch_add(written);
+	        data += written;
+	        size -= written;
+	    }
+	    return S_OK;
+	}
+
 	iTJSDispatch2 *objthis; ///< 自己オブジェクト情報の参照
 	iTJSDispatch2 *window; ///< ウインドウオブジェクト情報の参照(イベント取得に必要)
 	HWND hwnd; ///< ウインドウハンドラ。メインスレッド停止中に Window にアクセスすると固まるので処理前にとっておく
@@ -790,8 +855,12 @@ private:
 	// レスポンス
 	IStream *outputStream;  ///< 受信用ストリーム
 	vector<BYTE>outputData; ///< 受信用データ
-	DWORD outputLength; ///< 受信データサイズ
-	DWORD outputSize;   ///< 受信済みデータサイズ
+	std::atomic<long long> outputLength; ///< 受信データサイズ
+	std::atomic<long long> outputSize{0};   ///< 受信済みデータサイズ
+
+	std::atomic<long long> publishedContentLength{0};
+	std::wstring downloadError;
+	bool headRequest = false;
 
 	int readyState;
 	int statusCode; ///< HTTPステータスコード
@@ -828,6 +897,7 @@ NCB_REGISTER_CLASS(HttpRequest) {
 	NCB_PROPERTY_RO(contentType, getContentType);
 	NCB_PROPERTY_RO(contentTypeEncoding, getContentTypeEncoding);
 	NCB_PROPERTY_RO(contentLength, getContentLength);
+	NCB_PROPERTY_RO(receivedLength, getReceivedLength);
 }
 
 NCB_PRE_REGIST_CALLBACK(initEncoding);

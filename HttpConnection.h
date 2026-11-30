@@ -163,9 +163,13 @@ public:
 	}
 
 	// 取得されたコンテンツの長さ
-	DWORD getContentLength() const {
+	long long getContentLength() const {
 		return contentLength;
 	}
+
+	// Declared length is separate from the legacy EOF fallback.
+	long long getDeclaredContentLength() const;
+	void updateContentLength();
 
 	// コンテンツの MIME-TYPE
 	const TCHAR *getContentType() const {
@@ -232,7 +236,7 @@ protected:
 
 	// 受信用データ
 	bool validContentLength;
-	DWORD contentLength;	  ///< Content-Length
+	long long contentLength;	  ///< Content-Length
 	tstring contentType;	  ///< Content-Type: のtype部
 	tstring encoding;		  ///< Content-Type: のエンコーディング部
 

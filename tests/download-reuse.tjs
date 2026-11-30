@@ -1,0 +1,52 @@
+// Reuse one HttpRequest across responses, aborts, open calls and header failures.
+try {
+Debug.startLogToFile();
+Plugins.link("DIR/httprequest.dll");
+global.win=new Window();
+global.req=new HttpRequest(win, false, "reuse-test", API);
+global.stage=0;
+global.report=[];
+global.check=function(condition, message) {
+ if(!condition) throw new Exception(message+"; contentLength="+req.contentLength);
+};
+global.fail=function(e) { ["FAIL "+e.message].save("DIR/RESULT"); System.exit(); };
+global.start=function(path, previous, method="POST") {
+ req.open(method,"http://127.0.0.1:PORT/"+path);
+ check(req.contentLength==previous,"open must retain previous length at stage "+stage);
+ check(req.receivedLength==0,"open must reset receivedLength");
+ req.send("","DIR/reuse.bin");
+};
+req.onReadyStateChange=function(state) {
+ if(state!=global.HttpRequest.LOADED) return;
+ try {
+  var previous;
+  if(stage==0) {
+   check(req.status==200 && req.contentLength==65537 && req.receivedLength==65537,"initial response");
+   req.abort();
+   check(req.contentLength==65537 && req.receivedLength==0,"abort must retain contentLength only");
+   report.add("known -> abort -> open"); stage=1; start("headers-error",65537);
+  } else if(stage==1) {
+   check(req.status==0 && req.contentLength==65537 && req.receivedLength==0,"header failure must retain previous length");
+   report.add("header failure retained 65537"); stage=2; start("unknown",65537);
+  } else if(stage==2) {
+   previous=(API==0 ? 32769 : 0);
+   check(req.status==200 && req.contentLength==previous && req.receivedLength==32769,"unknown length fallback");
+   req.abort(); check(req.contentLength==previous,"abort after unknown length");
+   report.add("unknown fallback retained after abort"); stage=3; start("empty",previous);
+  } else if(stage==3) {
+   check(req.status==200 && req.contentLength==0 && req.receivedLength==0,"new empty response must replace old length");
+   stage=4; start("large-head",0,"HEAD");
+  } else if(stage==4) {
+   check(req.status==200 && req.contentLength==4294967313 && req.receivedLength==0,"64bit HEAD length");
+   req.abort(); check(req.contentLength==4294967313,"abort must preserve all 64 bits");
+   stage=5; start("headers-error",4294967313);
+  } else if(stage==5) {
+   check(req.status==0 && req.contentLength==4294967313 && req.receivedLength==0,"header failure must retain all 64 bits");
+   report.add("empty replaced old length; HEAD -> abort -> open -> error retained 4294967313");
+   report.save("DIR/aborted.txt");
+  } else { throw new Exception("unexpected extra completion"); }
+ } catch(e) { fail(e); }
+};
+check(req.contentLength==0,"initial length");
+start("known",0);
+} catch(e) { ["FAIL "+e.message].save("DIR/RESULT"); System.exit(); }

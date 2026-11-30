@@ -31,3 +31,16 @@ add_library(${PROJECT_NAME} SHARED
 target_link_libraries(${PROJECT_NAME} PUBLIC
     ncbind
 )
+
+option(HTTPREQUEST_DOWNLOAD_FAULTS "Inject output failures for download tests only" OFF)
+if(HTTPREQUEST_DOWNLOAD_FAULTS)
+    target_compile_options(${PROJECT_NAME} PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/tests/download-fault.h")
+endif()
+
+option(HTTPREQUEST_DOWNLOAD_TESTS "Build native download transfer tests" OFF)
+if(HTTPREQUEST_DOWNLOAD_TESTS)
+    enable_testing()
+    add_executable(content-length-test tests/content-length-test.cpp HttpConnection.cpp)
+    target_compile_definitions(content-length-test PRIVATE UNICODE _UNICODE)
+    add_test(NAME content-length COMMAND content-length-test)
+endif()

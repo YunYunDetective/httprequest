@@ -326,20 +326,6 @@ void HttpConnectionWinHttp::queryInfo()
 		}
 	}
 
-	// Content-Length 取得
-	{
-		DWORD dwSize = sizeof(contentLength);
-		if (WinHttpQueryHeaders(hRequest,
-								WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-								NULL,
-								&contentLength,
-								&dwSize,
-								WINHTTP_NO_HEADER_INDEX))
-			{
-				validContentLength = true;
-			}
-	}
-
 	// Content-Type 取得
 	{
 		DWORD dwSize = 0;
@@ -430,6 +416,8 @@ void HttpConnectionWinHttp::queryInfo()
 			delete [] buf;
 		}
 	}
+
+	updateContentLength();
 
 	::LeaveCriticalSection(&cs);
 }

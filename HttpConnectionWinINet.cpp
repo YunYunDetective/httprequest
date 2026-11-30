@@ -350,10 +350,6 @@ HttpConnectionWinINet::queryInfo()
 		free(buf);
 	}
 
-	contentLength = 0;
-	length = sizeof contentLength;
-	validContentLength = HttpQueryInfo(hReq, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER,
-									   (LPVOID)&contentLength,  &length, 0) != FALSE;
 
 	contentType.erase();
 	encoding.erase();
@@ -374,6 +370,8 @@ HttpConnectionWinINet::queryInfo()
 		GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
 		TCHAR *buf = (TCHAR*)malloc(sizeof(*buf) * length);
 		if (buf && HttpQueryInfo(hReq, HTTP_QUERY_RAW_HEADERS, buf, &length, NULL) && length > 0) {
+			// HttpQueryInfo returns bytes, while the parser indexes TCHARs.
+			length /= sizeof(TCHAR);
 			size_t n = 0;
 			while (n<length) {
 				TCHAR *p = buf + n;
@@ -398,6 +396,7 @@ HttpConnectionWinINet::queryInfo()
 		}
 		free(buf);
 	}
+	updateContentLength();
 }
 
 
@@ -419,7 +418,7 @@ HttpConnectionWinINet::response(ResponseCallback callback, void *context)
 		// HTMLをパースして Content-Type からエンコーディングを取得する必要がある
 		bool needParseHtml = _tcsicmp(contentType.c_str(), _T("text/html")) == 0 && encoding.empty();
 
-		DWORD size = 0;
+		long long size = 0;
 		DWORD len;
 		BYTE work[BUFSIZE];
 		while (true) {

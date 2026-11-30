@@ -147,10 +147,23 @@ class HttpRequest {
 	property contentTypeEncoding;
 
 	/**
-	 * レスポンスの Content-Length
-	 * @description ヘッダに無い場合はファイルダウンロード完了後にサイズ確定します。
+	 * レスポンスの Content-Length (読み取り専用64bit整数)。
+	 * @description 初期値は 0。open/send/abort では前回の値を保持します。
+	 * 新しいレスポンスヘッダ取得時に更新し、長さ未指定なら 0。ヘッダ名の大小文字は不問。
+	 * WinINetではヘッダに長さが無い場合、正常受信完了後に実測サイズが入ります。
+	 * WinHTTPではその場合も 0 のままです (従来動作を維持)。
+	 * onProgress と LOADED で参照可能。大容量の値も32bitで切り詰めません。
 	 */
 	property contentLength;
+
+	/**
+	 * 保存先またはメモリに受け入れた受信済みバイト数 (読み取り専用64bit整数)。
+	 * onProgress と LOADED で参照可能。保存/通信失敗時も値を保持します。
+	 * open/send/abort で 0 に戻ります。
+	 */
+	property receivedLength;
+
+
 	
 	// ------------------------------------
 	// イベント
